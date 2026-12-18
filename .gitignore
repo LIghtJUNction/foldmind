@@ -1,6 +1,11 @@
 __pycache__/
 *.pyc
 .DS_Store
-out
+.venv/
+out/
+checkpoints/
+*.pth
+*.zst
+.pytest_cache/
 website/
 docs-minimind/

@@ -54,11 +54,18 @@ def resolve_dtype(dtype, device):
 
 
 # ======== 学习率 ========
-def get_lr(current_step, total_steps, lr, warmup_ratio=0.0):
+def get_lr(current_step, total_steps, lr, warmup_ratio=0.0, schedule="cosine", decay_ratio=0.2):
     warmup = max(1, int(warmup_ratio * total_steps)) if warmup_ratio > 0 else 0
     # Training loops pass one-based steps; step 0 is before the first update.
     if warmup > 0 and current_step <= warmup:
         return lr * current_step / warmup
+    if schedule == "wsd":
+        decay_steps = max(1, int(decay_ratio * total_steps))
+        stable_end = max(warmup, total_steps - decay_steps)
+        if current_step <= stable_end:
+            return lr
+        progress = min(1.0, (current_step - stable_end) / max(1, total_steps - stable_end))
+        return lr * (0.1 + 0.45 * (1 + math.cos(math.pi * progress)))
     angle = math.pi * (current_step - warmup) / max(1, total_steps - warmup)
     return lr * (0.1 + 0.45 * (1 + math.cos(angle)))
 
