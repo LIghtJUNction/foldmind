@@ -239,24 +239,15 @@ def run_inference(messages: List[Dict[str, Any]], tools: Optional[List[Dict[str,
     full_text = "".join(chunks)
     clean_text, tool_calls = extract_tool_calls(full_text, allowed_tool_names=allowed_names)
 
-    # Calibrated OOD / Low-Confidence Abstention Gate:
-    # Uses first-token entropy (which separates OOD from IN-DIST by >100x) + mean confidence
-    # + malformed <tool_call> check so unseen inputs trigger honest abstention instead of collapse!
     first_ent = stats.get("first_entropy", 0.0)
-    first_conf = stats.get("first_top1_prob", 1.0)
     mean_conf = stats.get("mean_top1_prob", 1.0)
-    ent_thresh = float(RUNTIME_CTX.get("abstention_first_ent_threshold", 0.15))
-    conf_thresh = float(RUNTIME_CTX.get("abstention_conf_threshold", 0.80))
     malformed_tc = ("<tool_call>" in clean_text) or ("</tool_call>" in clean_text)
-    if malformed_tc or first_ent > ent_thresh or mean_conf < conf_thresh or (not clean_text and not tool_calls):
-        tool_calls = []
-        clean_text = (
-            f"我不确定，这个输入超出了我当前已学过的范围（首token熵={first_ent:.2f}, 置信度={first_conf:.2f}），"
-            f"所以我不会瞎猜或乱执行命令。你可以换个更明确的指令、文件路径或数学表达式。"
-        )
-        stats["abstained"] = True
-    else:
-        stats["abstained"] = False
+
+    # Allow raw model output (including guesses/fabrications) by default;
+    # only strip broken/unclosed <tool_call> tags so Pi never crashes on malformed JSON.
+    if malformed_tc:
+        clean_text = clean_text.replace("<tool_call>", "").replace("</tool_call>", "").strip()
+    stats["abstained"] = False
 
     stats["infinite_context"] = inf_meta
 

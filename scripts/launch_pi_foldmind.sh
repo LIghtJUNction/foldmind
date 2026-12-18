@@ -100,7 +100,7 @@ providers["foldmind"] = {
         {
             "id": model_id,
             "name": "FoldMind 2-Simplicial Agent (5.84M)",
-            "contextWindow": 32768,
+            "contextWindow": 131072,
             "maxTokens": 160,
         }
     ],
