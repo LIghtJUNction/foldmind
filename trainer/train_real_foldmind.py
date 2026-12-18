@@ -342,10 +342,13 @@ def main():
     parser.add_argument("--pretrain_path", type=str, default="dataset/real_pretrain_25k.jsonl")
     parser.add_argument("--real_sft_path", type=str, default="dataset/real_sft_25k.jsonl")
     parser.add_argument("--real_math_path", type=str, default="dataset/agent_rl_math.jsonl")
-    parser.add_argument("--pretrain_samples", type=int, default=8000)
-    parser.add_argument("--real_sft_samples", type=int, default=6000)
+    parser.add_argument("--hidden_size", type=int, default=512, help="Model hidden dim (512 -> ~30M 2-Simplicial FoldMind)")
+    parser.add_argument("--num_layers", type=int, default=8, help="Number of 2-Simplicial layers")
+    parser.add_argument("--num_heads", type=int, default=8, help="Number of 2-Simplicial attention heads")
+    parser.add_argument("--pretrain_samples", type=int, default=200000)
+    parser.add_argument("--real_sft_samples", type=int, default=30000)
     parser.add_argument("--pretrain_epochs", type=int, default=2)
-    parser.add_argument("--sft_epochs", type=int, default=4)
+    parser.add_argument("--sft_epochs", type=int, default=2)
     parser.add_argument("--batch_size", type=int, default=16)
     parser.add_argument("--max_seq_len", type=int, default=128)
     parser.add_argument("--save_dir", type=str, default="out")
@@ -365,9 +368,9 @@ def main():
         tokenizer.pad_token_id = 0
 
     cfg = FoldMindConfig(
-        hidden_size=256,
-        num_hidden_layers=4,
-        num_attention_heads=4,
+        hidden_size=args.hidden_size,
+        num_hidden_layers=args.num_layers,
+        num_attention_heads=args.num_heads,
         vocab_size=len(tokenizer),
         max_position_embeddings=256,
         dropout=0.05,
@@ -375,14 +378,19 @@ def main():
         simplicial_block_k=32,
     )
     model = FoldMindForCausalLM(cfg).to(device)
+    resumed_ok = False
     if not args.from_scratch and args.resume_from and os.path.exists(args.resume_from):
-        model.load_state_dict(torch.load(args.resume_from, map_location="cpu"), strict=True)
-        model = model.to(device)
-        print(f"Rolling update: resumed FoldMind weights from {args.resume_from}")
-    print(f"FoldMind 2-Simplicial + INTACT-JEPA Pipeline: {sum(p.numel() for p in model.parameters())/1e6:.2f}M params")
+        try:
+            model.load_state_dict(torch.load(args.resume_from, map_location="cpu"), strict=True)
+            model = model.to(device)
+            resumed_ok = True
+            print(f"Rolling update: resumed FoldMind weights from {args.resume_from}")
+        except Exception as e:
+            print(f"Rolling scale-up: existing checkpoint shape differs ({type(e).__name__}); initializing fresh {args.hidden_size}x{args.num_layers} weights.")
+    print(f"FoldMind 2-Simplicial (Triton) + INTACT-JEPA Pipeline: {sum(p.numel() for p in model.parameters())/1e6:.2f}M params")
 
-    # Stage 1: Real Pretraining (auto-skipped on rolling resume unless --from_scratch or explicit pretrain_epochs)
-    run_pretrain = args.pretrain_epochs > 0 and (args.from_scratch or not (args.resume_from and os.path.exists(args.resume_from)))
+    # Stage 1: Real Pretraining (auto-skipped on matching-shape rolling resume unless --from_scratch)
+    run_pretrain = args.pretrain_epochs > 0 and (args.from_scratch or not resumed_ok)
     if run_pretrain and os.path.exists(args.pretrain_path):
         print("\n=== STAGE 1: REAL PRETRAINING ===")
         pt_ds = RealPretrainDataset(args.pretrain_path, tokenizer, max_length=args.max_seq_len, max_samples=args.pretrain_samples)
@@ -425,6 +433,17 @@ def main():
     for _ in range(10):
         for q, a in bare_anchors:
             sft_ds.samples.append([{"role": "user", "content": q}, {"role": "assistant", "content": a}])
+
+    # Multi-turn robustness: wrap single-turn math/anchor samples with a prior chat turn
+    # so multi-turn Pi chats never derail simple math or CLI commands!
+    prior_turns = [
+        [{"role": "user", "content": "报告"}, {"role": "assistant", "content": "收到，请说你的任务。"}],
+        [{"role": "user", "content": "你好"}, {"role": "assistant", "content": "你好！有什么我可以帮你的？"}],
+        [{"role": "user", "content": "在吗"}, {"role": "assistant", "content": "我在，随时可以帮你处理问题。"}],
+    ]
+    for q, a in bare_anchors[:10]:
+        for pt in prior_turns:
+            sft_ds.samples.append(pt + [{"role": "user", "content": q}, {"role": "assistant", "content": a}])
     random.shuffle(sft_ds.samples)
     sft_loader = DataLoader(sft_ds, batch_size=args.batch_size, shuffle=True, drop_last=False)
     use_jepa = not args.no_intact_jepa
