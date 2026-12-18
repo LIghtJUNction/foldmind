@@ -23,6 +23,7 @@ from transformers import AutoTokenizer
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from model.model_foldmind import FoldMindConfig, FoldMindForCausalLM
+from model.intact_jepa import IntactJEPAModule, vicreg_loss
 from trainer.train_agent_sft import format_chat_prompt
 from trainer.train_math_sft import evaluate_math_heldout
 from trainer.trainer_utils import get_lr, setup_seed
@@ -168,13 +169,33 @@ class RealMixedSFTDataset(Dataset):
         )
 
 
-def train_loop(model, loader, epochs, lr, device, stage_name):
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.02)
+def _corrupt_prompt_for_jepa(x: torch.Tensor, m: torch.Tensor, vocab_size: int) -> tuple:
+    """Domain-agnostic JEPA noise view: random vocab tokens + mild dropout on sequence."""
+    B, L = x.shape
+    xn = x.clone()
+    mn = m.clone()
+    for b in range(B):
+        vlen = int(m[b].sum().item())
+        if vlen <= 6:
+            continue
+        # Randomly replace 15% of tokens with random vocab noise to force latent invariance
+        drop = (torch.rand(vlen, device=x.device) < 0.15)
+        if drop.any():
+            noise = torch.randint(10, max(11, vocab_size - 10), (int(drop.sum().item()),), device=x.device)
+            xn[b, :vlen][drop] = noise
+    return xn, mn
+
+
+def train_loop(model, loader, epochs, lr, device, stage_name, jepa_module=None, jepa_weight: float = 0.25):
+    params = list(model.parameters()) + (list(jepa_module.parameters()) if jepa_module is not None else [])
+    optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=0.02)
     total_steps = epochs * len(loader)
     t0 = time.time()
     step = 0
     for ep in range(1, epochs + 1):
         model.train()
+        if jepa_module is not None:
+            jepa_module.train()
         ep_loss = 0.0
         for x, y, m in loader:
             step += 1
@@ -184,10 +205,25 @@ def train_loop(model, loader, epochs, lr, device, stage_name):
                 pg["lr"] = cur_lr
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
-                loss = model(x, attention_mask=m, labels=y).loss
+                out = model(x, attention_mask=m, labels=y)
+                loss = out.loss
+                if jepa_module is not None:
+                    h_c = model.model(x, attention_mask=m)[0]
+                    xn, mn = _corrupt_prompt_for_jepa(x, m, model.config.vocab_size)
+                    h_n = model.model(xn, attention_mask=mn)[0]
+                    z_c = jepa_module.pool_hidden(h_c, m)
+                    z_n = jepa_module.pool_hidden(h_n, mn)
+                    inv = torch.nn.functional.mse_loss(
+                        torch.nn.functional.normalize(z_n, dim=-1),
+                        torch.nn.functional.normalize(z_c.detach(), dim=-1),
+                    )
+                    v1, c1 = vicreg_loss(z_c)
+                    v2, c2 = vicreg_loss(z_n)
+                    jepa_loss = 2.0 * inv + 0.5 * (v1 + v2) + 0.05 * (c1 + c2)
+                    loss = loss + jepa_weight * jepa_loss
             if torch.isfinite(loss):
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                torch.nn.utils.clip_grad_norm_(params, 1.0)
                 optimizer.step()
                 ep_loss += loss.item()
         print(f"  [{stage_name}] Epoch {ep:2d}/{epochs} | loss={ep_loss/max(1,len(loader)):.4f} | lr={cur_lr:.6f} | elapsed={time.time()-t0:.1f}s", flush=True)
@@ -205,6 +241,7 @@ def main():
     parser.add_argument("--batch_size", type=int, default=16)
     parser.add_argument("--max_seq_len", type=int, default=128)
     parser.add_argument("--save_dir", type=str, default="out")
+    parser.add_argument("--use_intact_jepa", action="store_true", help="Enable INTACT-JEPA latent noise-invariance + VICReg regularizer during SFT")
     args = parser.parse_args()
 
     setup_seed(42)
@@ -251,7 +288,8 @@ def main():
         max_length=args.max_seq_len,
     )
     sft_loader = DataLoader(sft_ds, batch_size=args.batch_size, shuffle=True, drop_last=False)
-    train_loop(model, sft_loader, args.sft_epochs, lr=1.5e-3, device=device, stage_name="SFT")
+    jepa_mod = IntactJEPAModule(hidden_size=cfg.hidden_size, latent_dim=128, num_actions=8).to(device) if args.use_intact_jepa else None
+    train_loop(model, sft_loader, args.sft_epochs, lr=1.5e-3, device=device, stage_name="SFT", jepa_module=jepa_mod)
 
     os.makedirs(args.save_dir, exist_ok=True)
     pth_p = os.path.join(args.save_dir, "foldmind_agent_256.pth")
