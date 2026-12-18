@@ -78,6 +78,16 @@ def extract_tool_calls(text: str, allowed_tool_names: Optional[List[str]] = None
     return clean_text, tool_calls
 
 
+ACP_TAG_RE = re.compile(r"\s*<acp\b[^>]*>.*?</acp>\s*", re.DOTALL | re.IGNORECASE)
+
+
+def _strip_harness_tags(text: str) -> str:
+    """Remove Pi/ACP harness metadata tags (e.g. <acp tokens="2" type="text">m00001</acp>) from message text."""
+    if not text:
+        return ""
+    return ACP_TAG_RE.sub("", text).strip()
+
+
 def extract_multimodal_inputs(messages: List[Dict[str, Any]], device):
     """
     Normalizes OpenAI multimodal content arrays (text / image_url / input_audio / video_url)
@@ -115,7 +125,11 @@ def extract_multimodal_inputs(messages: List[Dict[str, Any]], device):
                 elif ptype == "image_url":
                     text_parts.append("[IMAGE]")
             nm = dict(m)
-            nm["content"] = "\n".join(p for p in text_parts if p)
+            nm["content"] = _strip_harness_tags("\n".join(p for p in text_parts if p))
+            norm_msgs.append(nm)
+        elif isinstance(content, str):
+            nm = dict(m)
+            nm["content"] = _strip_harness_tags(content)
             norm_msgs.append(nm)
         else:
             norm_msgs.append(m)
@@ -248,7 +262,8 @@ def run_inference(messages: List[Dict[str, Any]], tools: Optional[List[Dict[str,
     if RUNTIME_CTX.get("verbose", True):
         last_u = next((m.get("content", "")[:60] for m in reversed(norm_msgs) if m.get("role") == "user"), "")
         print(
-            f"[FoldMind] user={last_u!r} | first_ent={first_ent:.3f} | abst={stats['abstained']} | "
+            f"[FoldMind] user={last_u!r} | first_ent={first_ent:.3f} | mean_conf={mean_conf:.2f} | "
+            f"malformed={malformed_tc} | abst={stats['abstained']} | "
             f"tools={[t['function']['name'] for t in tool_calls]} | out={clean_text[:50]!r}",
             flush=True,
         )
