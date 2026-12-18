@@ -498,6 +498,7 @@ class FoldMindForCausalLM(PreTrainedModel, GenerationMixin):
         top_k=50,
         eos_token_id=2,
         do_sample=False,
+        repetition_penalty=1.0,
         registry=None,
         budget=None,
         stream_mode="text",
@@ -578,6 +579,13 @@ class FoldMindForCausalLM(PreTrainedModel, GenerationMixin):
                 ent = float(-(probs_cal * torch.log(probs_cal.clamp(min=1e-12))).sum(dim=-1).item())
                 gen_top1_probs.append(top1_p)
                 gen_entropies.append(ent)
+
+                if repetition_penalty != 1.0 and gen_token_ids:
+                    recent_seen = torch.tensor(list(set(gen_token_ids[-24:])), dtype=torch.long, device=logits.device)
+                    score = logits[0, recent_seen]
+                    logits[0, recent_seen] = torch.where(
+                        score > 0, score / repetition_penalty, score * repetition_penalty
+                    )
 
                 if do_sample:
                     logits = logits / max(temperature, 1e-6)

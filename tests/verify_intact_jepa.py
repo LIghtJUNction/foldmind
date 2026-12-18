@@ -233,7 +233,7 @@ def run_ab_experiment(device):
         z_c = jepa_b.pool_hidden(h_c, mask_c)
         z_n = jepa_b.pool_hidden(h_n, mask_n)
         z_nx = jepa_b.pool_hidden(h_nx, mask_nx)
-        z_g = jepa_b.pool_hidden(h_g, mask_g)
+        z_g = jepa_b.pool_hidden(h_g, mask_g, use_ema_target=True)
 
         intact_loss, _ = jepa_b.compute_intact_loss(z_c, z_n, z_nx, z_g, labels)
         # Keep light NTP on clean text so language capability is retained alongside JEPA
@@ -249,6 +249,7 @@ def run_ab_experiment(device):
         loss.backward()
         torch.nn.utils.clip_grad_norm_(list(model_b.parameters()) + list(jepa_b.parameters()), 1.0)
         opt_b.step()
+        jepa_b.update_ema(decay=0.95)
 
     # ---- Evaluation on Clean & UNSEEN Heavy Surface-Noise OOD ----
     model_a.eval(); head_a.eval()

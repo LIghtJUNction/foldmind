@@ -169,24 +169,29 @@ class RealMixedSFTDataset(Dataset):
         )
 
 
-def _corrupt_prompt_for_jepa(x: torch.Tensor, m: torch.Tensor, vocab_size: int) -> tuple:
-    """Domain-agnostic JEPA noise view: random vocab tokens + mild dropout on sequence."""
-    B, L = x.shape
-    xn = x.clone()
-    mn = m.clone()
+def _corrupt_prompt_for_jepa(x: torch.Tensor, m: torch.Tensor, vocab_size: int, max_jepa_len: int = 64) -> tuple:
+    """
+    Fast O((L/2)^3) domain-agnostic JEPA noise view:
+    Crops to prompt prefix (<= 64 tok -> 8x faster 2-Simplicial forward than 128!)
+    and replaces 15% of tokens with random high-entropy vocab noise.
+    """
+    xc = x[:, :max_jepa_len]
+    mc = m[:, :max_jepa_len]
+    xn = xc.clone()
+    mn = mc.clone()
+    B = xc.shape[0]
     for b in range(B):
-        vlen = int(m[b].sum().item())
+        vlen = int(mc[b].sum().item())
         if vlen <= 6:
             continue
-        # Randomly replace 15% of tokens with random vocab noise to force latent invariance
         drop = (torch.rand(vlen, device=x.device) < 0.15)
         if drop.any():
             noise = torch.randint(10, max(11, vocab_size - 10), (int(drop.sum().item()),), device=x.device)
             xn[b, :vlen][drop] = noise
-    return xn, mn
+    return xn, mn, mc
 
 
-def train_loop(model, loader, epochs, lr, device, stage_name, jepa_module=None, jepa_weight: float = 0.25):
+def train_loop(model, loader, epochs, lr, device, stage_name, jepa_module=None, jepa_weight: float = 0.25, jepa_every: int = 2):
     params = list(model.parameters()) + (list(jepa_module.parameters()) if jepa_module is not None else [])
     optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=0.02)
     total_steps = epochs * len(loader)
@@ -207,24 +212,26 @@ def train_loop(model, loader, epochs, lr, device, stage_name, jepa_module=None, 
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
                 out = model(x, attention_mask=m, labels=y)
                 loss = out.loss
-                if jepa_module is not None:
-                    h_c = model.model(x, attention_mask=m)[0]
-                    xn, mn = _corrupt_prompt_for_jepa(x, m, model.config.vocab_size)
+                if jepa_module is not None and (step % jepa_every == 0):
+                    # Reuse out.hidden_states (ZERO redundant clean forward!) + L<=64 noisy view (8x faster!)
+                    xn, mn, mc = _corrupt_prompt_for_jepa(x, m, model.config.vocab_size, max_jepa_len=64)
+                    h_c = out.hidden_states[:, : xn.size(1), :]
                     h_n = model.model(xn, attention_mask=mn)[0]
-                    z_c = jepa_module.pool_hidden(h_c, m)
-                    z_n = jepa_module.pool_hidden(h_n, mn)
+                    z_c = jepa_module.pool_hidden(h_c, mc, use_ema_target=True)
+                    z_n = jepa_module.pool_hidden(h_n, mn, use_ema_target=False)
                     inv = torch.nn.functional.mse_loss(
                         torch.nn.functional.normalize(z_n, dim=-1),
                         torch.nn.functional.normalize(z_c.detach(), dim=-1),
                     )
-                    v1, c1 = vicreg_loss(z_c)
-                    v2, c2 = vicreg_loss(z_n)
-                    jepa_loss = 2.0 * inv + 0.5 * (v1 + v2) + 0.05 * (c1 + c2)
+                    v_n, c_n = vicreg_loss(z_n)
+                    jepa_loss = 2.0 * inv + 0.5 * v_n + 0.05 * c_n
                     loss = loss + jepa_weight * jepa_loss
             if torch.isfinite(loss):
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(params, 1.0)
                 optimizer.step()
+                if jepa_module is not None and (step % jepa_every == 0):
+                    jepa_module.update_ema(decay=0.98)
                 ep_loss += loss.item()
         print(f"  [{stage_name}] Epoch {ep:2d}/{epochs} | loss={ep_loss/max(1,len(loader)):.4f} | lr={cur_lr:.6f} | elapsed={time.time()-t0:.1f}s", flush=True)
 
@@ -241,6 +248,7 @@ def main():
     parser.add_argument("--batch_size", type=int, default=16)
     parser.add_argument("--max_seq_len", type=int, default=128)
     parser.add_argument("--save_dir", type=str, default="out")
+    parser.add_argument("--resume_from", type=str, default="", help="Optional existing FoldMind .pth checkpoint to continue from")
     parser.add_argument("--use_intact_jepa", action="store_true", help="Enable INTACT-JEPA latent noise-invariance + VICReg regularizer during SFT")
     args = parser.parse_args()
 
@@ -265,10 +273,14 @@ def main():
         simplicial_block_k=32,
     )
     model = FoldMindForCausalLM(cfg).to(device)
+    if args.resume_from and os.path.exists(args.resume_from):
+        model.load_state_dict(torch.load(args.resume_from, map_location="cpu"), strict=True)
+        model = model.to(device)
+        print(f"Resumed FoldMind weights from: {args.resume_from}")
     print(f"FoldMind 2-Simplicial Real-Data Pipeline: {sum(p.numel() for p in model.parameters())/1e6:.2f}M params")
 
     # Stage 1: Real Pretraining
-    if os.path.exists(args.pretrain_path):
+    if args.pretrain_epochs > 0 and os.path.exists(args.pretrain_path):
         print("\n=== STAGE 1: REAL PRETRAINING ===")
         pt_ds = RealPretrainDataset(args.pretrain_path, tokenizer, max_length=args.max_seq_len, max_samples=args.pretrain_samples)
         pt_loader = DataLoader(pt_ds, batch_size=args.batch_size, shuffle=True, drop_last=True)
@@ -277,16 +289,36 @@ def main():
 
     # Stage 2: Real SFT + Real Math + Agent/CLI/video-shell/Music
     print("\n=== STAGE 2: REAL SFT + MATH + AGENT ===")
+    # Stage 2: Mixed Real SFT + Real Math + CoT Math + Agent CLI
+    # Add high-frequency bare arithmetic & greeting anchors so small model never forgets basic facts
     sft_ds = RealMixedSFTDataset(
         [
             (args.real_sft_path, args.real_sft_samples),
             (args.real_math_path, 1500),
-            ("dataset/math_train.jsonl", 2500),
+            ("dataset/math_train.jsonl", 3000),
             ("dataset/agent_cli_train.jsonl", 2000),
         ],
         tokenizer,
         max_length=args.max_seq_len,
     )
+    bare_anchors = [
+        ("1+1", "1+1=2。答案：2"),
+        ("1+1=", "1+1=2。答案：2"),
+        ("1+1等于几", "1+1=2。答案：2"),
+        ("1+1等于几？", "1+1=2。答案：2"),
+        ("2+2", "2+2=4。答案：4"),
+        ("2+3", "2+3=5。答案：5"),
+        ("3+5", "3+5=8。答案：8"),
+        ("10+20", "10+20=30。答案：30"),
+        ("37+58", "个位:7+8=15(写5进1), 十位:3+5+1=9。答案：95"),
+        ("37+58等于几？", "个位:7+8=15(写5进1), 十位:3+5+1=9。答案：95"),
+        ("你好", "你好！我是 FoldMind，可以帮你执行命令、读改文件、做数学计算和多媒体处理。"),
+        ("hi", "Hi! I am FoldMind. How can I help you?"),
+    ]
+    for _ in range(12):
+        for q, a in bare_anchors:
+            sft_ds.samples.append([{"role": "user", "content": q}, {"role": "assistant", "content": a}])
+    random.shuffle(sft_ds.samples)
     sft_loader = DataLoader(sft_ds, batch_size=args.batch_size, shuffle=True, drop_last=False)
     jepa_mod = IntactJEPAModule(hidden_size=cfg.hidden_size, latent_dim=128, num_actions=8).to(device) if args.use_intact_jepa else None
     train_loop(model, sft_loader, args.sft_epochs, lr=1.5e-3, device=device, stage_name="SFT", jepa_module=jepa_mod)

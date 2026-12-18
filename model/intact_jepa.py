@@ -113,26 +113,40 @@ class IntactJEPAModule(nn.Module):
         hidden_size: int,
         latent_dim: int = 128,
         num_actions: int = 8,
+        num_salience_heads: int = 4,
     ):
         super().__init__()
         self.hidden_size = hidden_size
         self.latent_dim = latent_dim
         self.num_actions = num_actions
+        self.num_salience_heads = num_salience_heads
 
-        # Attention-gated salience pooling: learns to focus on invariant semantic essence
-        # and down-weight high-entropy surface noise tokens!
+        # Multi-head attention-gated salience pooling: each head latches onto a distinct
+        # semantic cue (action verb, target entity, safety flag, etc.) and zeros out noise!
         self.salience_gate = nn.Sequential(
             nn.LayerNorm(hidden_size),
-            nn.Linear(hidden_size, 1),
+            nn.Linear(hidden_size, num_salience_heads),
         )
+        self.head_merge = nn.Linear(hidden_size * num_salience_heads, hidden_size)
 
-        # Latent projector from 2-Simplicial backbone hidden states
+        # Online latent projector from 2-Simplicial backbone hidden states
         self.encoder_proj = nn.Sequential(
             nn.LayerNorm(hidden_size),
             nn.Linear(hidden_size, latent_dim),
             nn.GELU(),
             nn.Linear(latent_dim, latent_dim),
         )
+
+        # EMA target projector (true JEPA stop-gradient anchor for stable latent targets)
+        self.target_proj = nn.Sequential(
+            nn.LayerNorm(hidden_size),
+            nn.Linear(hidden_size, latent_dim),
+            nn.GELU(),
+            nn.Linear(latent_dim, latent_dim),
+        )
+        self.target_proj.load_state_dict(self.encoder_proj.state_dict())
+        for p in self.target_proj.parameters():
+            p.requires_grad = False
 
         # Learned goal-prototype bank (for search-free direct inference when explicit z_g is not given)
         self.goal_query_net = nn.Sequential(
@@ -154,14 +168,33 @@ class IntactJEPAModule(nn.Module):
         # INTACT Isomorphic Four-Slot Action Law
         self.action_law = IntactFourSlotActionLaw(latent_dim=latent_dim, num_actions=num_actions)
 
-    def pool_hidden(self, hidden_states: torch.Tensor, attention_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
-        """Attention-gated salience pooling over FoldMind 2-Simplicial hidden states -> [B, latent_dim]."""
-        h = hidden_states.float()
-        scores = self.salience_gate(h).squeeze(-1)  # [B, L]
+    @torch.no_grad()
+    def update_ema(self, decay: float = 0.99):
+        """Update stop-gradient EMA target projector from online encoder_proj."""
+        for p_ema, p_on in zip(self.target_proj.parameters(), self.encoder_proj.parameters()):
+            p_ema.data.mul_(decay).add_(p_on.data, alpha=1.0 - decay)
+
+    def _salience_pool_vec(self, hidden_states: torch.Tensor, attention_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+        h = hidden_states.float()  # [B, L, H]
+        scores = self.salience_gate(h)  # [B, L, K]
         if attention_mask is not None:
-            scores = scores.masked_fill(attention_mask == 0, -1e9)
-        weights = torch.softmax(scores, dim=-1).unsqueeze(-1)  # [B, L, 1]
-        pooled = (h * weights).sum(dim=1)
+            scores = scores.masked_fill(attention_mask.unsqueeze(-1) == 0, -1e9)
+        weights = torch.softmax(scores, dim=1)  # [B, L, K]
+        # [B, K, L] @ [B, L, H] -> [B, K, H] -> [B, K*H]
+        pooled_heads = torch.bmm(weights.transpose(1, 2), h).reshape(h.shape[0], -1)
+        return self.head_merge(pooled_heads)
+
+    def pool_hidden(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: Optional[torch.Tensor] = None,
+        use_ema_target: bool = False,
+    ) -> torch.Tensor:
+        """Multi-head salience pooling over FoldMind 2-Simplicial hidden states -> [B, latent_dim]."""
+        pooled = self._salience_pool_vec(hidden_states, attention_mask)
+        if use_ema_target:
+            with torch.no_grad():
+                return self.target_proj(pooled.detach())
         return self.encoder_proj(pooled)
 
     def predict_action_direct(
