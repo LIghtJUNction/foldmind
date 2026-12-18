@@ -429,7 +429,7 @@ def load_model_for_server(checkpoint: str, config_path: Optional[str], device_st
 
 def main():
     parser = argparse.ArgumentParser(description="FoldMind OpenAI-Compatible API Server (for Pi / VM Agents)")
-    parser.add_argument("--checkpoint", type=str, default="out/foldmind_agent_256.pth")
+    parser.add_argument("--checkpoint", type=str, default="out/foldmind_agent_256.zst")
     parser.add_argument("--config", type=str, default="out/foldmind_agent_256_config.json")
     parser.add_argument("--model_id", type=str, default="foldmind-2simplicial-agent")
     parser.add_argument("--host", type=str, default="0.0.0.0")

@@ -28,9 +28,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ ! -f "$CKPT" ]]; then
-  echo "[FoldMind] Checkpoint $CKPT not found. Training quick checkpoint first..."
-  .venv/bin/python dataset/agent_cli_sft_gen.py --num_train 1200 --num_val 60
-  .venv/bin/python trainer/train_agent_sft.py --epochs 4 --batch_size 16 --max_seq_len 144
+  echo "[FoldMind] Checkpoint $CKPT not found. Running unified 2-Simplicial + INTACT-JEPA trainer..."
+  .venv/bin/python trainer/train_real_foldmind.py --from_scratch --pretrain_samples 3000 --real_sft_samples 3000 --pretrain_epochs 1 --sft_epochs 2
 fi
 
 # 1. Start FoldMind OpenAI Server in background if not already healthy

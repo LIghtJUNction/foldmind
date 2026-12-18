@@ -248,8 +248,9 @@ def main():
     parser.add_argument("--batch_size", type=int, default=16)
     parser.add_argument("--max_seq_len", type=int, default=128)
     parser.add_argument("--save_dir", type=str, default="out")
-    parser.add_argument("--resume_from", type=str, default="", help="Optional existing FoldMind .pth checkpoint to continue from")
-    parser.add_argument("--use_intact_jepa", action="store_true", help="Enable INTACT-JEPA latent noise-invariance + VICReg regularizer during SFT")
+    parser.add_argument("--resume_from", type=str, default="out/foldmind_agent_256.pth", help="Rolling-update checkpoint (auto-resumes if present unless --from_scratch)")
+    parser.add_argument("--from_scratch", action="store_true", help="Ignore existing checkpoint and train from scratch")
+    parser.add_argument("--no_intact_jepa", action="store_true", help="Disable default INTACT-JEPA regularizer (ablation only)")
     args = parser.parse_args()
 
     setup_seed(42)
@@ -273,14 +274,15 @@ def main():
         simplicial_block_k=32,
     )
     model = FoldMindForCausalLM(cfg).to(device)
-    if args.resume_from and os.path.exists(args.resume_from):
+    if not args.from_scratch and args.resume_from and os.path.exists(args.resume_from):
         model.load_state_dict(torch.load(args.resume_from, map_location="cpu"), strict=True)
         model = model.to(device)
-        print(f"Resumed FoldMind weights from: {args.resume_from}")
-    print(f"FoldMind 2-Simplicial Real-Data Pipeline: {sum(p.numel() for p in model.parameters())/1e6:.2f}M params")
+        print(f"Rolling update: resumed FoldMind weights from {args.resume_from}")
+    print(f"FoldMind 2-Simplicial + INTACT-JEPA Pipeline: {sum(p.numel() for p in model.parameters())/1e6:.2f}M params")
 
-    # Stage 1: Real Pretraining
-    if args.pretrain_epochs > 0 and os.path.exists(args.pretrain_path):
+    # Stage 1: Real Pretraining (auto-skipped on rolling resume unless --from_scratch or explicit pretrain_epochs)
+    run_pretrain = args.pretrain_epochs > 0 and (args.from_scratch or not (args.resume_from and os.path.exists(args.resume_from)))
+    if run_pretrain and os.path.exists(args.pretrain_path):
         print("\n=== STAGE 1: REAL PRETRAINING ===")
         pt_ds = RealPretrainDataset(args.pretrain_path, tokenizer, max_length=args.max_seq_len, max_samples=args.pretrain_samples)
         pt_loader = DataLoader(pt_ds, batch_size=args.batch_size, shuffle=True, drop_last=True)
@@ -320,18 +322,23 @@ def main():
             sft_ds.samples.append([{"role": "user", "content": q}, {"role": "assistant", "content": a}])
     random.shuffle(sft_ds.samples)
     sft_loader = DataLoader(sft_ds, batch_size=args.batch_size, shuffle=True, drop_last=False)
-    jepa_mod = IntactJEPAModule(hidden_size=cfg.hidden_size, latent_dim=128, num_actions=8).to(device) if args.use_intact_jepa else None
-    train_loop(model, sft_loader, args.sft_epochs, lr=1.5e-3, device=device, stage_name="SFT", jepa_module=jepa_mod)
+    use_jepa = not args.no_intact_jepa
+    jepa_mod = IntactJEPAModule(hidden_size=cfg.hidden_size, latent_dim=128, num_actions=8).to(device) if use_jepa else None
+    train_loop(model, sft_loader, args.sft_epochs, lr=1.5e-3, device=device, stage_name="SFT+INTACT-JEPA" if use_jepa else "SFT", jepa_module=jepa_mod)
 
+    # Atomic rolling checkpoint swap (write .tmp then rename so readers never see partial files)
     os.makedirs(args.save_dir, exist_ok=True)
     pth_p = os.path.join(args.save_dir, "foldmind_agent_256.pth")
     zst_p = os.path.join(args.save_dir, "foldmind_agent_256.zst")
     cfg_p = os.path.join(args.save_dir, "foldmind_agent_256_config.json")
-    torch.save({k: v.half().cpu() for k, v in model.state_dict().items()}, pth_p)
-    zb = model.save_zstd(zst_p, mode="bf16_shuffle")
-    with open(cfg_p, "w", encoding="utf-8") as f:
+    torch.save({k: v.half().cpu() for k, v in model.state_dict().items()}, pth_p + ".tmp")
+    os.replace(pth_p + ".tmp", pth_p)
+    zb = model.save_zstd(zst_p + ".tmp", mode="bf16_shuffle")
+    os.replace(zst_p + ".tmp", zst_p)
+    with open(cfg_p + ".tmp", "w", encoding="utf-8") as f:
         json.dump(cfg.to_dict(), f, indent=2)
-    print(f"\nSaved Real-Data Checkpoint: {pth_p} | {zst_p} ({zb/1024/1024:.2f} MB)")
+    os.replace(cfg_p + ".tmp", cfg_p)
+    print(f"\nSaved Rolling Checkpoint (atomic): {pth_p} | {zst_p} ({zb/1024/1024:.2f} MB)")
 
     # Quick honest open-chat & math probe
     print("\n=== HONEST LIVE PROBE (UNCONSTRAINED) ===")
