@@ -242,11 +242,47 @@ def run_inference(messages: List[Dict[str, Any]], tools: Optional[List[Dict[str,
     first_ent = stats.get("first_entropy", 0.0)
     mean_conf = stats.get("mean_top1_prob", 1.0)
     malformed_tc = ("<tool_call>" in clean_text) or ("</tool_call>" in clean_text)
+    low_conf_tool = bool(tool_calls) and (first_ent > 0.25)
 
-    # Allow raw model output (including guesses/fabrications) by default;
-    # only strip broken/unclosed <tool_call> tags so Pi never crashes on malformed JSON.
-    if malformed_tc:
-        clean_text = clean_text.replace("<tool_call>", "").replace("</tool_call>", "").strip()
+    # Never censor plain text (user allows guessing/fabricating),
+    # BUT if the model tries to fire a low-confidence or malformed <tool_call> on chat/QA,
+    # suppress the `<` opening token at step 0 and re-generate a clean plain-text reply!
+    if malformed_tc or low_conf_tool:
+        lt_ids = tokenizer.encode("<", add_special_tokens=False)
+        tc_ids = tokenizer.encode("<tool_call>", add_special_tokens=False)
+        ban_ids = list({i for i in (lt_ids[:1] + tc_ids[:1])})
+
+        def _ban_tool_start(step, _ids, logits):
+            if step == 0 and ban_ids:
+                logits = logits.clone()
+                logits[:, ban_ids] = -1e9
+            return logits
+
+        retry_stats: Dict[str, Any] = {}
+        with MODEL_LOCK:
+            retry_chunks = list(
+                model.generate_stream(
+                    inputs=inp,
+                    tokenizer=tokenizer,
+                    attention_mask=attn_mask,
+                    max_new_tokens=min(max_tokens, model.config.max_position_embeddings - len(p_ids)),
+                    do_sample=(temperature > 0.05),
+                    repetition_penalty=1.15,
+                    temperature=max(temperature, 1e-4),
+                    top_p=top_p,
+                    eos_token_id=tokenizer.eos_token_id,
+                    registry=BufferRegistry(),
+                    budget=ExecutionBudget(),
+                    stream_mode="text",
+                    logits_processor=_ban_tool_start,
+                    stats=retry_stats,
+                )
+            )
+        retry_text = "".join(retry_chunks)
+        clean_text, tool_calls = extract_tool_calls(retry_text, allowed_tool_names=allowed_names)
+        if "<tool_call>" in clean_text or "</tool_call>" in clean_text:
+            clean_text = clean_text.replace("<tool_call>", "").replace("</tool_call>", "").strip()
+        stats["tool_suppressed_retry"] = True
     stats["abstained"] = False
 
     stats["infinite_context"] = inf_meta
