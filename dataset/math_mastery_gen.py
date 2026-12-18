@@ -32,7 +32,7 @@ def _is_val_pair(op: str, a: int, b: int, c: int = 0) -> bool:
 
 
 def make_add(a: int, b: int, rng: random.Random):
-    p = rng.choice([f"{a}+{b}等于几？", f"计算 {a} + {b}", f"{a} + {b} = ?"])
+    p = rng.choice([f"{a}+{b}", f"{a}+{b}=", f"{a}+{b}等于几？", f"计算 {a} + {b}", f"{a} + {b} = ?", f"{a}加{b}是多少"])
     ans = a + b
     if a < 10 and b < 10:
         resp = f"{a}+{b}={ans}。答案：{ans}"
@@ -47,7 +47,7 @@ def make_add(a: int, b: int, rng: random.Random):
 
 
 def make_sub(a: int, b: int, rng: random.Random):
-    p = rng.choice([f"{a}-{b}等于几？", f"计算 {a} - {b}", f"{a} - {b} = ?"])
+    p = rng.choice([f"{a}-{b}", f"{a}-{b}=", f"{a}-{b}等于几？", f"计算 {a} - {b}", f"{a} - {b} = ?", f"{a}减{b}是多少"])
     ans = a - b
     if a >= b:
         if a < 10:
@@ -66,7 +66,7 @@ def make_sub(a: int, b: int, rng: random.Random):
 
 
 def make_mul(a: int, b: int, rng: random.Random):
-    p = rng.choice([f"{a}*{b}等于几？", f"{a}×{b}等于几？", f"计算 {a} * {b}"])
+    p = rng.choice([f"{a}*{b}", f"{a}*{b}等于几？", f"{a}×{b}等于几？", f"计算 {a} * {b}", f"{a}乘以{b}等于几"])
     ans = a * b
     if a < 10 and b < 10:
         resp = f"{a}*{b}={ans}。答案：{ans}"

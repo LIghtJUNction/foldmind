@@ -191,9 +191,43 @@ def _corrupt_prompt_for_jepa(x: torch.Tensor, m: torch.Tensor, vocab_size: int, 
     return xn, mn, mc
 
 
-def train_loop(model, loader, epochs, lr, device, stage_name, jepa_module=None, jepa_weight: float = 0.25, jepa_every: int = 2):
+def _corrupt_prompt_only(x: torch.Tensor, y: torch.Tensor, m: torch.Tensor, vocab_size: int, rate: float = 0.12) -> torch.Tensor:
+    """
+    Denoising Prompt-Invariance SFT: perturbs ONLY the user prompt tokens (where y == -100)
+    with domain-agnostic random vocab noise while keeping assistant target labels untouched!
+    Forces the autoregressive 2-Simplicial decoder to rely on invariant intent, not surface noise.
+    """
+    xn = x.clone()
+    B = x.shape[0]
+    for b in range(B):
+        prompt_mask = (y[b] == -100) & (m[b] == 1)
+        p_idx = torch.nonzero(prompt_mask, as_tuple=False).squeeze(-1)
+        if p_idx.numel() <= 6:
+            continue
+        # Keep the first 2 and last 2 prompt tokens (role markers) intact; jitter middle tokens
+        mid = p_idx[2:-2]
+        drop = torch.rand(mid.numel(), device=x.device) < rate
+        if drop.any():
+            sel = mid[drop]
+            xn[b, sel] = torch.randint(10, max(11, vocab_size - 10), (sel.numel(),), device=x.device)
+    return xn
+
+
+def train_loop(
+    model,
+    loader,
+    epochs,
+    lr,
+    device,
+    stage_name,
+    jepa_module=None,
+    jepa_weight: float = 0.25,
+    jepa_every: int = 2,
+    label_smoothing: float = 0.05,
+    denoise_prob: float = 0.25,
+):
     params = list(model.parameters()) + (list(jepa_module.parameters()) if jepa_module is not None else [])
-    optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=0.02)
+    optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=0.05)
     total_steps = epochs * len(loader)
     t0 = time.time()
     step = 0
@@ -209,9 +243,20 @@ def train_loop(model, loader, epochs, lr, device, stage_name, jepa_module=None, 
             for pg in optimizer.param_groups:
                 pg["lr"] = cur_lr
             optimizer.zero_grad(set_to_none=True)
+
+            # Denoising Prompt-Invariance SFT: on 25% of steps, jitter prompt tokens while keeping clean targets y!
+            x_in = _corrupt_prompt_only(x, y, m, model.config.vocab_size, rate=0.12) if (denoise_prob > 0 and random.random() < denoise_prob) else x
+
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
-                out = model(x, attention_mask=m, labels=y)
-                loss = out.loss
+                out = model(x_in, attention_mask=m, labels=None)
+                shift_logits = out.logits[..., :-1, :].contiguous()
+                shift_labels = y[..., 1:].contiguous()
+                loss = torch.nn.functional.cross_entropy(
+                    shift_logits.view(-1, shift_logits.size(-1)),
+                    shift_labels.view(-1),
+                    ignore_index=-100,
+                    label_smoothing=label_smoothing,
+                )
                 if jepa_module is not None and (step % jepa_every == 0):
                     # Reuse out.hidden_states (ZERO redundant clean forward!) + L<=64 noisy view (8x faster!)
                     xn, mn, mc = _corrupt_prompt_for_jepa(x, m, model.config.vocab_size, max_jepa_len=64)
@@ -292,12 +337,12 @@ def main():
     # Stage 2: Real SFT + Real Math + Agent/CLI/video-shell/Music
     print("\n=== STAGE 2: REAL SFT + MATH + AGENT ===")
     # Stage 2: Mixed Real SFT + Real Math + CoT Math + Agent CLI
-    # Add high-frequency bare arithmetic & greeting anchors so small model never forgets basic facts
+    # Add high-frequency bare arithmetic, greeting & open-QA anchors so small model doesn't misfire tools on chat/QA
     sft_ds = RealMixedSFTDataset(
         [
             (args.real_sft_path, args.real_sft_samples),
-            (args.real_math_path, 1500),
-            ("dataset/math_train.jsonl", 3000),
+            (args.real_math_path, 2500),
+            ("dataset/math_train.jsonl", 4000),
             ("dataset/agent_cli_train.jsonl", 2000),
         ],
         tokenizer,
@@ -316,8 +361,12 @@ def main():
         ("37+58等于几？", "个位:7+8=15(写5进1), 十位:3+5+1=9。答案：95"),
         ("你好", "你好！我是 FoldMind，可以帮你执行命令、读改文件、做数学计算和多媒体处理。"),
         ("hi", "Hi! I am FoldMind. How can I help you?"),
+        ("解释什么是人工智能", "人工智能（AI）是研究如何让计算机模拟人类学习、推理、感知与决策等智能行为的技术领域。"),
+        ("什么是机器学习", "机器学习是人工智能的一个分支，指让模型从数据中自动学习规律并泛化到未见样本的方法。"),
+        ("介绍一下Python", "Python 是一种简洁易读的高级编程语言，广泛用于脚本自动化、数据科学、Web 开发和人工智能。"),
+        ("你是谁", "我是 FoldMind，基于全局因果三元注意力（2-Simplicial Attention）和 INTACT-JEPA 训练的本地助手。"),
     ]
-    for _ in range(12):
+    for _ in range(10):
         for q, a in bare_anchors:
             sft_ds.samples.append([{"role": "user", "content": q}, {"role": "assistant", "content": a}])
     random.shuffle(sft_ds.samples)
