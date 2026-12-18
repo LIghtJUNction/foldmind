@@ -213,6 +213,51 @@ def _corrupt_prompt_only(x: torch.Tensor, y: torch.Tensor, m: torch.Tensor, voca
     return xn
 
 
+def _first_token_tool_unlikelihood_loss(
+    shift_logits: torch.Tensor,
+    shift_labels: torch.Tensor,
+    tool_open_token_ids: list,
+) -> torch.Tensor:
+    """
+    Root-cause mathematical fix for <tool_call> prior collapse on unseen chat/QA:
+    In SFT data, <tool_call> concentrates ~10% of the entire prior onto a SINGLE opening token `<`,
+    whereas 90% of chat/QA is dispersed over 500+ starting tokens (~0.2% each).
+    For every non-tool sample (first supervised assistant token NOT in tool_open_token_ids),
+    explicitly penalize P(token_0 in tool_open_token_ids) via unlikelihood loss:
+        L_unlik = -log(1 - sum_{t in tool_open} P(t | prompt))
+    """
+    if not tool_open_token_ids:
+        return shift_logits.new_zeros(())
+    B = shift_labels.size(0)
+    losses = []
+    tool_set = set(tool_open_token_ids)
+    for b in range(B):
+        valid = torch.nonzero(shift_labels[b] != -100, as_tuple=False)
+        if valid.numel() == 0:
+            continue
+        pos0 = int(valid[0].item())
+        tgt0 = int(shift_labels[b, pos0].item())
+        if tgt0 not in tool_set:
+            probs0 = torch.softmax(shift_logits[b, pos0].float(), dim=-1)
+            p_tool = probs0[tool_open_token_ids].sum().clamp(min=0.0, max=1.0 - 1e-6)
+            losses.append(-torch.log1p(-p_tool))
+    if not losses:
+        return shift_logits.new_zeros(())
+    return torch.stack(losses).mean()
+
+
+def _infer_intent_labels(shift_labels: torch.Tensor, tool_open_token_ids: list) -> torch.Tensor:
+    """Derive 2-way intent target (0=TEXT_ANSWER, 1=TOOL_CALL) directly from assistant response target."""
+    B = shift_labels.size(0)
+    tool_set = set(tool_open_token_ids)
+    intents = torch.zeros(B, dtype=torch.long, device=shift_labels.device)
+    for b in range(B):
+        valid = torch.nonzero(shift_labels[b] != -100, as_tuple=False)
+        if valid.numel() > 0 and int(shift_labels[b, int(valid[0].item())].item()) in tool_set:
+            intents[b] = 1
+    return intents
+
+
 def train_loop(
     model,
     loader,
@@ -225,6 +270,8 @@ def train_loop(
     jepa_every: int = 2,
     label_smoothing: float = 0.05,
     denoise_prob: float = 0.25,
+    tool_open_token_ids=None,
+    unlik_weight: float = 1.5,
 ):
     params = list(model.parameters()) + (list(jepa_module.parameters()) if jepa_module is not None else [])
     optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=0.05)
@@ -257,6 +304,11 @@ def train_loop(
                     ignore_index=-100,
                     label_smoothing=label_smoothing,
                 )
+                # Root-cause fix: crush <tool_call> unigram prior bias on every non-tool sample!
+                if tool_open_token_ids and unlik_weight > 0:
+                    loss = loss + unlik_weight * _first_token_tool_unlikelihood_loss(
+                        shift_logits, shift_labels, tool_open_token_ids
+                    )
                 if jepa_module is not None and (step % jepa_every == 0):
                     # Reuse out.hidden_states (ZERO redundant clean forward!) + L<=64 noisy view (8x faster!)
                     xn, mn, mc = _corrupt_prompt_for_jepa(x, m, model.config.vocab_size, max_jepa_len=64)
@@ -269,7 +321,11 @@ def train_loop(
                         torch.nn.functional.normalize(z_c.detach(), dim=-1),
                     )
                     v_n, c_n = vicreg_loss(z_n)
-                    jepa_loss = 2.0 * inv + 0.5 * v_n + 0.05 * c_n
+                    # Supervise INTACT 4-slot action law on TEXT vs TOOL intent separation in latent space!
+                    intent_y = _infer_intent_labels(shift_labels, tool_open_token_ids or [])
+                    intent_logits = jepa_module.predict_action_direct(z_n)[:, :2]
+                    intent_ce = torch.nn.functional.cross_entropy(intent_logits, intent_y)
+                    jepa_loss = 2.0 * inv + 0.5 * v_n + 0.05 * c_n + 0.5 * intent_ce
                     loss = loss + jepa_weight * jepa_loss
             if torch.isfinite(loss):
                 loss.backward()
@@ -373,7 +429,25 @@ def main():
     sft_loader = DataLoader(sft_ds, batch_size=args.batch_size, shuffle=True, drop_last=False)
     use_jepa = not args.no_intact_jepa
     jepa_mod = IntactJEPAModule(hidden_size=cfg.hidden_size, latent_dim=128, num_actions=8).to(device) if use_jepa else None
-    train_loop(model, sft_loader, args.sft_epochs, lr=1.5e-3, device=device, stage_name="SFT+INTACT-JEPA" if use_jepa else "SFT", jepa_module=jepa_mod)
+    # Root-cause fix: collect ALL high-frequency template opener tokens (<tool_call>, 个位, 拆分, 先算)
+    # so general chat/QA never collapses into tool-call or math-scratchpad unigram priors!
+    opener_ids = []
+    for s in ["<", "<tool_call>", "个位", "拆分", "先算"]:
+        ids = tokenizer.encode(s, add_special_tokens=False)
+        if ids:
+            opener_ids.append(ids[0])
+    tool_open_ids = sorted(set(opener_ids))
+    train_loop(
+        model,
+        sft_loader,
+        args.sft_epochs,
+        lr=1.0e-3,
+        device=device,
+        stage_name="SFT+INTACT-JEPA+UNLIK" if use_jepa else "SFT+UNLIK",
+        jepa_module=jepa_mod,
+        tool_open_token_ids=tool_open_ids,
+        unlik_weight=2.0,
+    )
 
     # Atomic rolling checkpoint swap (write .tmp then rename so readers never see partial files)
     os.makedirs(args.save_dir, exist_ok=True)
