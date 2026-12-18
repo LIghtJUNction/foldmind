@@ -287,6 +287,9 @@ class OpenAIHandler(BaseHTTPRequestHandler):
                 "status": "ok",
                 "model": RUNTIME_CTX["model_id"],
                 "arch": "foldmind-2simplicial-v1",
+                "params_m": round(sum(p.numel() for p in RUNTIME_CTX["model"].parameters()) / 1e6, 2),
+                "hidden_size": RUNTIME_CTX["model"].config.hidden_size,
+                "layers": RUNTIME_CTX["model"].config.num_hidden_layers,
                 "infinite_context": True,
                 "stream_decoupled": True,
             })
