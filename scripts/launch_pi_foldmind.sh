@@ -66,13 +66,7 @@ else
 
   # Wait up to 30s for /health
   for _ in $(seq 1 60); do
-    if [[ "$RESTART" == "1" ]]; then
-  echo "[FoldMind] --restart: stopping any existing foldmind_openai_server on port ${PORT}..."
-  pkill -f "foldmind_openai_server.py.*--port ${PORT}" 2>/dev/null || pkill -f "foldmind_openai_server.py" 2>/dev/null || true
-  sleep 0.8
-fi
-
-if curl -sf "http://${CLIENT_HOST}:${PORT}/health" >/dev/null 2>&1; then
+    if curl -sf "http://${CLIENT_HOST}:${PORT}/health" >/dev/null 2>&1; then
       echo "[FoldMind] Server is ready!"
       break
     fi
