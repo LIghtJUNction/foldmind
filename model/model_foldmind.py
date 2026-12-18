@@ -542,6 +542,8 @@ class FoldMindForCausalLM(PreTrainedModel, GenerationMixin):
         if prefix_hit >= prompt_len:
             raise ValueError(f"initial_past_key_values len ({prefix_hit}) must be < prompt_len ({prompt_len})")
         gen_token_ids = []
+        gen_top1_probs = []
+        gen_entropies = []
         prev_decoded = ""
         model_processed_tokens = 0
         cancelled = False
@@ -569,6 +571,13 @@ class FoldMindForCausalLM(PreTrainedModel, GenerationMixin):
                 logits = outputs.logits[:, -1]
                 if logits_processor is not None:
                     logits = logits_processor(step, input_ids, logits)
+
+                # Track calibration stats (top-1 prob & entropy) before sampling
+                probs_cal = F.softmax(logits.float(), dim=-1)
+                top1_p = float(probs_cal.max(dim=-1).values.item())
+                ent = float(-(probs_cal * torch.log(probs_cal.clamp(min=1e-12))).sum(dim=-1).item())
+                gen_top1_probs.append(top1_p)
+                gen_entropies.append(ent)
 
                 if do_sample:
                     logits = logits / max(temperature, 1e-6)
@@ -633,6 +642,11 @@ class FoldMindForCausalLM(PreTrainedModel, GenerationMixin):
                     "expanded_bytes": executor.total_expanded_bytes,
                     "wire_bytes": executor.total_wire_bytes,
                     "programs_executed": executor.programs_executed,
+                    "first_top1_prob": gen_top1_probs[0] if gen_top1_probs else 0.0,
+                    "first_entropy": gen_entropies[0] if gen_entropies else 10.0,
+                    "mean_top1_prob": sum(gen_top1_probs) / max(1, len(gen_top1_probs)),
+                    "min_top1_prob": min(gen_top1_probs) if gen_top1_probs else 0.0,
+                    "mean_entropy": sum(gen_entropies) / max(1, len(gen_entropies)),
                     "ttft_ms": ttft_ms if ttft_ms is not None else total_ms,
                     "total_ms": total_ms,
                     "cancelled": cancelled,

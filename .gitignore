@@ -9,3 +9,4 @@ checkpoints/
 .pytest_cache/
 website/
 docs-minimind/
+dataset/*.jsonl

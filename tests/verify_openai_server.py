@@ -200,6 +200,37 @@ def main():
             assert r.returncode == 0 and os.path.exists(out_wav) and os.path.getsize(out_wav) > 10000
         print(f"  [PASS] 10. Music Output tool_call + real 48kHz WAV synthesis OK: {args_mus['command']!r}")
 
+        # 11. Infinite Context + Stream Decoupling over HTTP (6,000+ token multi-turn history!)
+        filler_turn = "这是一段用于测试无限上下文流式归档与工作窗口边界的背景日志记录，不包含关键密钥信息。" * 12
+        long_msgs = [
+            {"role": "user", "content": "请记住项目内部代号：PHOENIX-7749，部署端口是 9443。"},
+            {"role": "assistant", "content": "好的，已记录。"},
+        ]
+        for i in range(18):
+            long_msgs.append({"role": "user", "content": f"第{i}批背景日志：{filler_turn}"})
+            long_msgs.append({"role": "assistant", "content": f"已收到第{i}批日志。"})
+        long_msgs.append({"role": "user", "content": "前面提到的项目内部代号 PHOENIX-7749 对应的部署端口是多少？"})
+
+        st, resp_inf = http_json(f"{base}/v1/chat/completions", {
+            "model": "foldmind-2simplicial-agent",
+            "messages": long_msgs,
+            "temperature": 0.0,
+            "max_tokens": 32,
+        })
+        assert st == 200
+        fctx = resp_inf.get("foldmind_context", {})
+        assert fctx.get("used") is True, f"Expected infinite_context.used=True, got {fctx}"
+        assert fctx.get("total_input_tokens", 0) > 3000, f"Expected >3000 input tokens, got {fctx}"
+        assert fctx.get("gpu_working_tokens", 9999) <= 128, f"GPU working window overflow: {fctx}"
+        assert fctx.get("output_decoupled") is True
+        previews = " ".join(fctx.get("retrieved_preview", []))
+        assert "PHOENIX-7749" in previews or "9443" in previews, f"Needle not retrieved! previews={previews!r}"
+        print(
+            f"  [PASS] 11. Infinite Context over HTTP OK: total_input={fctx['total_input_tokens']} tok -> "
+            f"archived={fctx['archived_chunks']} chunks, gpu_window={fctx['gpu_working_tokens']} tok, "
+            f"needle_retrieved=True, output_decoupled=True"
+        )
+
         print("\nALL OPENAI SERVER / PI INTEGRATION TESTS PASSED!")
     finally:
         srv.shutdown()

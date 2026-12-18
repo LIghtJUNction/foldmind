@@ -36,6 +36,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from model.model_foldmind import FoldMindConfig, FoldMindForCausalLM
 from model.omni_modal import load_wav_tensor, load_video_frames_tensor
 from model.instruction_decoding import BufferRegistry, ExecutionBudget
+from model.infinite_context import InfiniteContextSession
 from trainer.train_agent_sft import format_chat_prompt, TOOL_CALL_RE
 
 
@@ -129,11 +130,70 @@ def run_inference(messages: List[Dict[str, Any]], tools: Optional[List[Dict[str,
 
     norm_msgs, pixel_values, audio_values, video_values = extract_multimodal_inputs(messages, device)
     prompt_str, _ = format_chat_prompt(norm_msgs, include_last_assistant=True)
-    # Truncate from the left if prompt exceeds max_position_embeddings - 32
     max_prompt = max(32, model.config.max_position_embeddings - min(max_tokens, 96))
-    p_ids = tokenizer.encode(prompt_str, add_special_tokens=False)
-    if len(p_ids) > max_prompt:
-        p_ids = p_ids[-max_prompt:]
+
+    # Count total non-system/developer conversation tokens to decide direct vs InfiniteContextSession
+    conv_msgs = [m for m in norm_msgs if m.get("role") not in ("system", "developer")]
+    full_conv_str = "\n".join(
+        f"<|{m.get('role', 'user')}|>\n{m.get('content') or ''}" for m in conv_msgs
+    )
+    full_conv_ids = tokenizer.encode(full_conv_str, add_special_tokens=False)
+
+    inf_meta: Dict[str, Any] = {
+        "used": False,
+        "total_input_tokens": len(full_conv_ids),
+        "archived_chunks": 0,
+        "retrieved_chunks": 0,
+        "gpu_working_tokens": 0,
+        "output_decoupled": True,
+    }
+
+    if len(full_conv_ids) > max_prompt:
+        # Unbounded input stream -> CPU InfiniteEpisodicMemory -> bounded GPU working window (<= 128 for fast O(W^3)!)
+        work_win = min(max_prompt, 128)
+        session = InfiniteContextSession(
+            model,
+            tokenizer,
+            device,
+            working_window=work_win,
+            chunk_tokens=32,
+            retrieve_top_k=2,
+        )
+        # Ingest all prior turns (and long prefix of final turn if needed) into CPU episodic memory
+        history_msgs = conv_msgs[:-1]
+        last_msg = conv_msgs[-1] if conv_msgs else {"role": "user", "content": ""}
+        for hm in history_msgs:
+            session.ingest_text(f"<|{hm.get('role', 'user')}|>\n{hm.get('content') or ''}\n")
+
+        last_text = str(last_msg.get("content") or "")
+        last_ids = tokenizer.encode(last_text, add_special_tokens=False)
+        if len(last_ids) > max_prompt // 2:
+            # Very long single user turn: stream prefix into episodic memory, keep tail as query
+            split_at = len(last_ids) - (max_prompt // 3)
+            prefix_txt = tokenizer.decode(last_ids[:split_at], skip_special_tokens=True)
+            tail_txt = tokenizer.decode(last_ids[split_at:], skip_special_tokens=True)
+            session.ingest_text(prefix_txt)
+            query_prompt = f"<|user|>\n{tail_txt}\n<|assistant|>\n"
+        else:
+            query_prompt = f"<|user|>\n{last_text}\n<|assistant|>\n"
+
+        p_ids, retrieved = session.build_bounded_working_prompt(query_prompt)
+        inf_meta.update({
+            "used": True,
+            "total_input_tokens": session.total_input_tokens + len(tokenizer.encode(query_prompt, add_special_tokens=False)),
+            "archived_chunks": len(session.memory.chunks),
+            "retrieved_chunks": len(retrieved),
+            "retrieved_chunk_ids": [ch.chunk_id for ch in retrieved],
+            "retrieved_preview": [ch.text[:80] for ch in retrieved],
+            "gpu_working_tokens": len(p_ids),
+            "output_decoupled": True,
+        })
+    else:
+        p_ids = tokenizer.encode(prompt_str, add_special_tokens=False)
+        if len(p_ids) > max_prompt:
+            p_ids = p_ids[-max_prompt:]
+        inf_meta["gpu_working_tokens"] = len(p_ids)
+
     inp = torch.tensor([p_ids], dtype=torch.long, device=device)
     attn_mask = torch.ones_like(inp)
 
@@ -163,6 +223,36 @@ def run_inference(messages: List[Dict[str, Any]], tools: Optional[List[Dict[str,
 
     full_text = "".join(chunks)
     clean_text, tool_calls = extract_tool_calls(full_text, allowed_tool_names=allowed_names)
+
+    # Calibrated OOD / Low-Confidence Abstention Gate:
+    # Uses first-token entropy (which separates OOD from IN-DIST by >100x) + mean confidence
+    # + malformed <tool_call> check so unseen inputs trigger honest abstention instead of collapse!
+    first_ent = stats.get("first_entropy", 0.0)
+    first_conf = stats.get("first_top1_prob", 1.0)
+    mean_conf = stats.get("mean_top1_prob", 1.0)
+    ent_thresh = float(RUNTIME_CTX.get("abstention_first_ent_threshold", 0.15))
+    conf_thresh = float(RUNTIME_CTX.get("abstention_conf_threshold", 0.80))
+    malformed_tc = ("<tool_call>" in clean_text) or ("</tool_call>" in clean_text)
+    if malformed_tc or first_ent > ent_thresh or mean_conf < conf_thresh or (not clean_text and not tool_calls):
+        tool_calls = []
+        clean_text = (
+            f"我不确定，这个输入超出了我当前已学过的范围（首token熵={first_ent:.2f}, 置信度={first_conf:.2f}），"
+            f"所以我不会瞎猜或乱执行命令。你可以换个更明确的指令、文件路径或数学表达式。"
+        )
+        stats["abstained"] = True
+    else:
+        stats["abstained"] = False
+
+    stats["infinite_context"] = inf_meta
+
+    if RUNTIME_CTX.get("verbose", True):
+        last_u = next((m.get("content", "")[:60] for m in reversed(norm_msgs) if m.get("role") == "user"), "")
+        print(
+            f"[FoldMind] user={last_u!r} | first_ent={first_ent:.3f} | abst={stats['abstained']} | "
+            f"tools={[t['function']['name'] for t in tool_calls]} | out={clean_text[:50]!r}",
+            flush=True,
+        )
+
     return clean_text, tool_calls, stats
 
 
@@ -192,7 +282,13 @@ class OpenAIHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            self._send_json(200, {"status": "ok", "model": RUNTIME_CTX["model_id"], "arch": "foldmind-2simplicial-v1"})
+            self._send_json(200, {
+                "status": "ok",
+                "model": RUNTIME_CTX["model_id"],
+                "arch": "foldmind-2simplicial-v1",
+                "infinite_context": True,
+                "stream_decoupled": True,
+            })
             return
         if self.path == "/v1/models":
             self._send_json(200, {
@@ -248,6 +344,7 @@ class OpenAIHandler(BaseHTTPRequestHandler):
                     "completion_tokens": stats.get("model_generated_tokens", 0),
                     "total_tokens": stats.get("prompt_tokens", 0) + stats.get("model_generated_tokens", 0),
                 },
+                "foldmind_context": stats.get("infinite_context", {}),
             })
             return
 

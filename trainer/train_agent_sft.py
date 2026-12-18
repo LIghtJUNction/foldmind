@@ -32,12 +32,15 @@ def format_chat_prompt(messages, include_last_assistant: bool = False):
         target = msgs[-1]["content"]
         msgs = msgs[:-1]
 
-    for m in msgs:
+    # Keep only recent non-system/developer turns so huge Pi system prompts never drown out user text
+    filtered = [m for m in msgs if m.get("role") not in ("system", "developer")]
+    if len(filtered) > 4:
+        filtered = filtered[-4:]
+
+    for m in filtered:
         role = m["role"]
         content = m.get("content") or ""
-        if role == "system":
-            continue  # keep prompt compact for O(n^3) 2-Simplicial efficiency
-        elif role == "assistant" and m.get("tool_calls"):
+        if role == "assistant" and m.get("tool_calls"):
             tcs = []
             for tc_obj in m["tool_calls"]:
                 fn = tc_obj.get("function", {})
