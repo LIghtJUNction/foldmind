@@ -16,7 +16,11 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import Sampler
 from transformers import AutoTokenizer, AutoModel, AutoModelForSequenceClassification
-from model.model_minimind import MiniMindForCausalLM
+from model.model_foldmind import (
+    FoldMindForCausalLM as MiniMindForCausalLM,
+    SIMPLICIAL_ARCH_VERSION,
+    validate_simplicial_state_dict,
+)
 
 # ======== 模型参数量 ========
 def get_model_params(model, config):
@@ -111,6 +115,7 @@ def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoc
                 wandb_id = getattr(wandb, 'id', None)
 
         resume_data = {
+            'arch_version': SIMPLICIAL_ARCH_VERSION,
             'model': state_dict,
             'optimizer': optimizer.state_dict(),
             'epoch': epoch,
@@ -135,6 +140,13 @@ def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoc
     else:  # 加载模式
         if os.path.exists(resume_path):
             ckp_data = torch.load(resume_path, map_location='cpu')
+            arch_ver = ckp_data.get('arch_version')
+            if arch_ver != SIMPLICIAL_ARCH_VERSION:
+                raise ValueError(
+                    f"[Incompatible Resume Checkpoint] {resume_path} has arch_version={arch_ver!r}, "
+                    f"expected {SIMPLICIAL_ARCH_VERSION!r}. Legacy standard-attention checkpoints cannot be resumed."
+                )
+            validate_simplicial_state_dict(ckp_data['model'], source=resume_path)
             saved_ws = ckp_data.get('world_size', 1)
             current_ws = dist.get_world_size() if dist.is_initialized() else 1
             if saved_ws != current_ws:
@@ -145,7 +157,9 @@ def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoc
 
 
 # ======== 模型初始化 ========
-def init_model(lm_config, from_weight='pretrain', tokenizer_path='../model', save_dir='../out', device='cuda'):
+def init_model(lm_config, from_weight='pretrain', tokenizer_path=None, save_dir='../out', device='cuda'):
+    if tokenizer_path is None:
+        tokenizer_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'model'))
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
     model = MiniMindForCausalLM(lm_config)
 
@@ -153,7 +167,8 @@ def init_model(lm_config, from_weight='pretrain', tokenizer_path='../model', sav
         moe_suffix = '_moe' if lm_config.use_moe else ''
         weight_path = f'{save_dir}/{from_weight}_{lm_config.hidden_size}{moe_suffix}.pth'
         weights = torch.load(weight_path, map_location='cpu')
-        model.load_state_dict(weights, strict=False)
+        validate_simplicial_state_dict(weights, source=weight_path)
+        model.load_state_dict(weights, strict=True)
         del weights
 
     get_model_params(model, lm_config)

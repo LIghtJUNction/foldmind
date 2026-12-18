@@ -1,8 +1,9 @@
 """
-Backward-compatible shim re-exporting FoldMind classes under MiniMind names.
-Core implementation now lives in `model/model_foldmind.py`.
+Compatibility re-export shim pointing exclusively to the 2-Simplicial FoldMind architecture.
+Standard self-attention is removed from the production model path.
 """
 from model.model_foldmind import (  # noqa: F401
+    SIMPLICIAL_ARCH_VERSION,
     FoldMindConfig,
     FoldMindBlock,
     FoldMindModel,
@@ -12,10 +13,8 @@ from model.model_foldmind import (  # noqa: F401
     MiniMindModel,
     MiniMindForCausalLM,
     RMSNorm,
-    Attention,
+    SimplicialAttention2D,
     FeedForward,
     MOEFeedForward,
-    precompute_freqs_cis,
-    apply_rotary_pos_emb,
-    repeat_kv,
+    validate_simplicial_state_dict,
 )
